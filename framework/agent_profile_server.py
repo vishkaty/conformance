@@ -48,6 +48,7 @@ class AgentProfileServer:
     profile_template_path: str | None = None,
     profile_dict: dict[str, Any] | None = None,
     webhook_base_url: str | None = None,
+    signing_jwk: dict[str, Any] | None = None,
   ):
     """Initialize AgentProfileServer with port and profile configuration.
 
@@ -63,12 +64,15 @@ class AgentProfileServer:
         server, such as a tunnel, for a server under test that cannot reach
         this machine's localhost. It replaces
         http://localhost:{webhook_port} in the profile.
+      signing_jwk: The public JWK to publish so a business can verify a
+        request signature we send. Omitted when the runner is not signing.
 
     """
     self.port = port
     self.webhook_port = webhook_port
     self.ucp_version = ucp_version
     self.webhook_base_url = webhook_base_url
+    self.signing_jwk = signing_jwk
     self.app = FastAPI()
 
     if profile_dict is not None:
@@ -96,7 +100,15 @@ class AgentProfileServer:
       )
     content = content.replace("{webhook_port}", str(self.webhook_port))
     content = content.replace("{ucp_version}", self.ucp_version)
-    return json.loads(content)
+    profile = json.loads(content)
+    if self.signing_jwk:
+      # The member is `signing_keys` at 2026-04-08 and `keys` from 2026-08-25
+      # (ucp#566), so the profile has to name it by the release it declares,
+      # or a business reading the other name finds no key and refuses every
+      # request with key_not_found.
+      member = "keys" if self.ucp_version >= "2026-08-25" else "signing_keys"
+      profile[member] = [dict(self.signing_jwk)]
+    return profile
 
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:

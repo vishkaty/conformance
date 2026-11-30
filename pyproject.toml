@@ -17,6 +17,7 @@ dependencies = [
     "ruff>=0.14.11",
     "pytest>=8.0.0",
     "pyyaml>=6.0",
+    "cryptography>=50.0.2",
 ]
 
 [project.scripts]
