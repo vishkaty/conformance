@@ -20,7 +20,7 @@ to a server advertising the shopping vertical.
 """
 
 from absl.testing import absltest
-from framework.base_test import DEFAULT_UCP_VERSION
+from framework.base_test import DEFAULT_UCP_VERSION, agent_profile_url
 from framework.decorators import (
   outside_catalog,
   requires_capability,
@@ -157,8 +157,17 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
     self.assertTrue(
       advertised_version, "Discovery profile must advertise a UCP version"
     )
+    # The profile URL stays the real one and only version= varies: this
+    # test is about version negotiation, and a placeholder profile is not
+    # resolvable. The version is read first, so the incompatible case below
+    # is refused on the version either way; it is the compatible case that
+    # goes on to signature verification, where a business that fetches the
+    # profile answers 400 invalid_profile_url instead of creating a session.
+    profile_url = agent_profile_url()
     headers = self.get_headers()
-    headers["UCP-Agent"] = f'profile="..."; version="{advertised_version}"'
+    headers["UCP-Agent"] = (
+      f'profile="{profile_url}"; version="{advertised_version}"'
+    )
     response = self.client.post(
       checkout_sessions_url,
       json=create_payload.model_dump(
@@ -169,7 +178,7 @@ class ShoppingProtocolTest(ShoppingIntegrationTestBase):
     self.assert_response_status(response, [200, 201])
 
     # 2. Incompatible Version
-    headers["UCP-Agent"] = 'profile="..."; version="2099-01-01"'
+    headers["UCP-Agent"] = f'profile="{profile_url}"; version="2099-01-01"'
     response = self.client.post(
       checkout_sessions_url,
       json=create_payload.model_dump(

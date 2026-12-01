@@ -83,12 +83,7 @@ class Ap2MandateTest(ShoppingIntegrationTestBase):
 
   def _start_agent_server(self) -> None:
     """Serve the agent profiles, including the one that declares AP2."""
-    flags = FLAGS
-    self.agent_server = Ap2AgentProfileServer(
-      port=flags.mock_agent_port if flags.is_parsed() else 8285,
-      webhook_port=flags.mock_webhook_port if flags.is_parsed() else 8284,
-      ucp_version=self.ucp_version,
-    )
+    self.agent_server = Ap2AgentProfileServer(**self.agent_server_kwargs())
     self.agent_server.start()
     self.addCleanup(self.agent_server.stop)
 

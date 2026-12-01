@@ -14,6 +14,7 @@
 
 """Base integration test class decoupled from specific business verticals."""
 
+from collections.abc import Callable
 import contextlib
 import json
 import logging
@@ -26,6 +27,12 @@ from absl.testing import absltest
 from framework.agent_profile_server import AgentProfileServer
 from framework.constants import DEFAULT_UCP_VERSION
 from framework.content_digest import add_content_digest
+from framework.request_signing import (
+  RequestSigner,
+  default_key,
+  load_private_key,
+  signing_hook,
+)
 from framework.discovery import (
   UcpProfile,
   fetch_server_profile,
@@ -42,6 +49,8 @@ __all__ = [
   "agent_profile_url",
   "flag_value",
   "is_local_url",
+  "request_hooks",
+  "request_signer",
 ]
 
 FLAGS = flags.FLAGS
@@ -151,6 +160,24 @@ _define_flag(
   "it as the webhook address.",
 )
 
+_define_flag(
+  flags.DEFINE_bool,
+  "sign_requests",
+  False,
+  "Sign every request the suite sends per RFC 9421 and publish the public "
+  "key on the test agent's profile. Off by default, so a business that "
+  "verifies nothing sees the traffic it saw before.",
+)
+_define_flag(
+  flags.DEFINE_string,
+  "signing_key",
+  None,
+  "PEM file holding the P-256 private key to sign with. Required when "
+  "--agent_profile_url is not on this machine. The default otherwise is a "
+  "standing key published in this repository, whose public half the agent "
+  "profile serves.",
+)
+
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
 
@@ -258,6 +285,85 @@ def describe_exchange(
   return ""
 
 
+# One signer per (key file, profile URL) for the life of the process. A key
+# per test would be refused: a verifier may cache the agent profile it
+# fetched, and the reference holds it for five minutes, so the key the first
+# request published is the key every later request is checked against.
+_SIGNERS: dict[tuple[str | None, str], RequestSigner] = {}
+
+
+def request_signer() -> RequestSigner | None:
+  """Return the signer for this run, or None when signing is off.
+
+  Raises:
+    ValueError: --signing_key names something that is not a P-256 PEM key,
+      or the agent profile is not on this machine and no key was given.
+
+  """
+  if not flag_value("sign_requests"):
+    return None
+  key_path = flag_value("signing_key")
+  profile_url = agent_profile_url()
+  if not key_path and not is_local_url(profile_url):
+    raise ValueError(
+      "--sign_requests needs --signing_key when the agent profile is not on "
+      "this machine. The standing key is derived from a label in this "
+      "repository, so publishing it at a reachable address lets anyone sign "
+      f"as the agent at {profile_url}"
+    )
+  signer = _SIGNERS.get((key_path, profile_url))
+  if signer is None:
+    key = load_private_key(key_path) if key_path else default_key()
+    signer = RequestSigner(key, profile_url)
+    _SIGNERS[(key_path, profile_url)] = signer
+  return signer
+
+
+def build_client(
+  base_url: str,
+  signer: RequestSigner | None,
+  note_request: Callable[[httpx.Request], None],
+  note_response: Callable[[httpx.Response], None],
+) -> httpx.Client:
+  """Build the suite's HTTP client. One place, so the hook ORDER is one fact.
+
+  The order is the whole of the signing contract on the client side, and it is
+  not visible from `request_hooks` alone: a caller that spread the hooks into
+  its own mapping could put the logger first and nothing would notice, because
+  every unit test would still pass and so would a signed suite run. The only
+  symptom is a log that shows an unsigned request. So the mapping is built
+  here, and `tests/signed_run_test.py` asserts on what this returns.
+  """
+  return httpx.Client(
+    base_url=base_url,
+    timeout=15.0,
+    event_hooks={
+      "request": request_hooks(signer, note_request),
+      "response": [note_response],
+    },
+  )
+
+
+def request_hooks(
+  signer: RequestSigner | None, *also: Callable[[httpx.Request], None]
+) -> list:
+  """Return the suite client's request hooks, in the order they run.
+
+  The digest comes first, so the signature covers the Content-Digest header
+  that goes on the wire. The signature comes next, before anything that only
+  reads the request, so `--verbose_http` logs what was actually sent;
+  `REDACTED_HEADERS` already covers `signature` and `signature-input`, so the
+  signature itself is not printed. `also` carries the hooks the suite has of
+  its own, and with no signer the list is exactly those, so an unsigned run
+  sends what it sent before this flag existed.
+  """
+  hooks = [add_content_digest]
+  if signer is not None:
+    hooks.append(signing_hook(signer))
+  hooks.extend(also)
+  return hooks
+
+
 class BaseIntegrationTest(absltest.TestCase):
   """Agnostic foundation for all UCP protocol and capability tests."""
 
@@ -312,14 +418,13 @@ class BaseIntegrationTest(absltest.TestCase):
     # Capability filtering check from @requires_capability decorator
     self._verify_required_capabilities()
 
-    # Every request with a body carries an RFC 9530 Content-Digest.
-    self.client = httpx.Client(
-      base_url=self.base_url,
-      timeout=15.0,
-      event_hooks={
-        "request": [add_content_digest, self._note_request],
-        "response": [self._note_response],
-      },
+    # Every request with a body carries an RFC 9530 Content-Digest, and
+    # every request carries an RFC 9421 signature when --sign_requests is
+    # set. Pass extensions={SKIP_SIGNING: True} on a request that has to go
+    # out without a credential.
+    self.signer = request_signer()
+    self.client = build_client(
+      self.base_url, self.signer, self._note_request, self._note_response
     )
     self.addCleanup(self.client.close)
 
@@ -392,15 +497,25 @@ class BaseIntegrationTest(absltest.TestCase):
             f"(min_version: {min_ver or 'any'})"
           )
 
+  def agent_server_kwargs(self) -> dict:
+    """Return the arguments every agent profile server is built with.
+
+    A test class that serves its own profile builds its own server, and it
+    builds it from this. Spelling the arguments out at each construction
+    site is how a profile ends up published without the signing key, which
+    a business resolving a key from `UCP-Agent` refuses with
+    profile_malformed or key_not_found.
+    """
+    return {
+      "port": FLAGS.mock_agent_port if FLAGS.is_parsed() else 8285,
+      "webhook_port": FLAGS.mock_webhook_port if FLAGS.is_parsed() else 8284,
+      "ucp_version": self.ucp_version,
+      "webhook_base_url": flag_value("webhook_base_url"),
+      "signing_jwk": self.signer.public_jwk() if self.signer else None,
+    }
+
   def _start_agent_server(self) -> None:
-    agent_port = FLAGS.mock_agent_port if FLAGS.is_parsed() else 8285
-    webhook_port = FLAGS.mock_webhook_port if FLAGS.is_parsed() else 8284
-    self.agent_server = AgentProfileServer(
-      port=agent_port,
-      webhook_port=webhook_port,
-      ucp_version=self.ucp_version,
-      webhook_base_url=flag_value("webhook_base_url"),
-    )
+    self.agent_server = AgentProfileServer(**self.agent_server_kwargs())
     self.agent_server.start()
     self.addCleanup(self.agent_server.stop)
 

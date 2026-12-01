@@ -17,7 +17,10 @@ dependencies = [
     "ruff>=0.14.11",
     "pytest>=8.0.0",
     "pyyaml>=6.0",
-    "cryptography>=50.0.2",
+    # Only `derive_private_key`, the DSS signature utils and EC public
+    # numbers are used, all long-standing APIs. The floor is deliberately low
+    # so this package does not drag every consumer onto a recent release.
+    "cryptography>=42.0.0",
 ]
 
 [project.scripts]

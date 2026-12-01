@@ -277,8 +277,75 @@ uv run ucp-conformance \
 ```
 
 The placeholder `request-signature` header has been removed. Requests with a
-body include a `Content-Digest` header (RFC 9530, SHA-256). RFC 9421 request
-signing is not yet covered.
+body include a `Content-Digest` header (RFC 9530, SHA-256).
+
+### Signing the requests the suite sends
+
+`--sign_requests` signs every request per RFC 9421 and publishes the public
+key on the test agent's profile, so a business that requires a credential can
+verify one. It is off by default: a run that does not ask for it sends
+exactly the traffic it sent before.
+
+```bash
+uv run ucp-conformance \
+  --server_url=http://localhost:8182 \
+  --sign_requests
+```
+
+The signature covers `@method`, `@authority` and `@path` on every request,
+`@query` when the target has one, `content-digest` and `content-type` when
+there is a body, and `idempotency-key`, `ucp-agent` and `signature-agent`
+when those headers are present. That is the set `signatures.md` requires a
+verifier to check, derived from each request rather than configured, because
+omitting one while the element is present means the signature does not cover
+the message.
+
+`--signing_key=agent.pem` signs with a P-256 key of your own, and giving it
+turns signing on. A target folder may carry `signing_key`, resolved against
+the folder like the other paths, or `sign_requests: true`.
+
+Without a key of your own the suite signs with a standing test key derived
+from a fixed label. It is published in the agent profile and is not a secret,
+which is why it is allowed only while the agent profile is on this machine:
+pointing `--agent_profile_url` at a reachable address and signing with a key
+published in this repository would let anyone sign as that agent, so the two
+together are refused and you need `--signing_key`.
+
+The standing key is the same in every run on purpose. A verifier caches the
+keys it resolved from a profile URL, with a TTL floor of 60 seconds that
+`overview.md` tells it to apply whatever the origin's `Cache-Control` says,
+and the reference holds them for five minutes. A key that changed per run
+would be published at a URL the cached profile already covers.
+`overview.md` does say a verifier **SHOULD** force-refresh once on a
+verification failure with an unknown `kid`, which would recover from exactly
+this, but the reference does not do that, so against it the whole run is
+refused with `key_not_found` until the cache expires. A standing key does not
+depend on that SHOULD being implemented. Expect the same effect for one
+window after you change keys.
+
+The discovery profile is fetched unsigned, because `/.well-known/ucp` is a
+public GET that the reference does not verify.
+
+A business under test has to be able to fetch the agent profile before it can
+verify anything, and `signatures.md` requires that profile URL to be HTTPS.
+The suite publishes its profile on `http://localhost`, so the reference needs
+`--allow_insecure_profile_urls` to resolve a key from it, and
+`--require_signatures` to refuse an unsigned request rather than log one:
+
+```bash
+uv run server.py \
+  --port=8182 \
+  --require_signatures \
+  --allow_insecure_profile_urls
+```
+
+Watch out for a green run that proves nothing. A reference started without
+those two options answers every signed request exactly as it answered the
+unsigned ones, logging `invalid_profile_url` and allowing the request
+anyway, so the suite passes without a single signature having been checked.
+Read the server log, or start it as above. Against a business elsewhere, pass
+`--agent_profile_url` with an HTTPS address that reaches the mock agent
+server, or it will have nothing it is willing to fetch.
 
 ---
 

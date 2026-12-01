@@ -31,6 +31,11 @@ env:
   MERCHANT_SERVER_PORT: 8182
   SIMULATION_SECRET: super-secret-sim-key
   DATABASE_PATH: /tmp/ucp_test
+  # A second server that requires RFC 9421 request signatures, with its own
+  # database so the two never contend for one SQLite file and the signed run
+  # does not inherit what the unsigned run left behind.
+  SIGNED_SERVER_PORT: 8183
+  SIGNED_DATABASE_PATH: /tmp/ucp_test_signed
 
 jobs:
   test:
@@ -113,5 +118,59 @@ jobs:
             --server_url=http://localhost:${MERCHANT_SERVER_PORT} \
             --simulation_secret=${SIMULATION_SECRET} \
             --conformance_input=shopping/fixtures/flower_shop/conformance_input.json \
+            --suite=all \
+            -v
+
+      # The run above stays unsigned, so this workflow keeps proving that the
+      # suite works against a business that verifies nothing. The steps below
+      # add a second server that refuses an unsigned request, and run the same
+      # suite against it with a credential.
+      - name: Initialize the signed run's database
+        # No condition, so these three carry the implicit `if: success()` the
+        # rest of the job carries. On a pull request the unsigned run above is
+        # `continue-on-error`, so a failure there does not stop these; on push
+        # and on the schedule it is not, so a broken unsigned suite skips the
+        # signed run rather than adding a second set of failures to read.
+        run: |
+          rm -rf ${SIGNED_DATABASE_PATH}
+          mkdir -p ${SIGNED_DATABASE_PATH}
+          uv run --directory samples/rest/python/server import_csv.py \
+            --products_db_path=${SIGNED_DATABASE_PATH}/products.db \
+            --transactions_db_path=${SIGNED_DATABASE_PATH}/transactions.db \
+            --data_dir=../../../../conformance/shopping/fixtures/flower_shop
+
+      - name: Start a Flower Shop server that requires signatures
+        run: |
+          uv run --directory samples/rest/python/server server.py \
+            --products_db_path=${SIGNED_DATABASE_PATH}/products.db \
+            --transactions_db_path=${SIGNED_DATABASE_PATH}/transactions.db \
+            --port=${SIGNED_SERVER_PORT} \
+            --simulation_secret=${SIMULATION_SECRET} \
+            --require_signatures \
+            --allow_insecure_profile_urls &
+          # The agent profile the suite publishes is on http://localhost, so
+          # the server needs --allow_insecure_profile_urls to resolve a key
+          # from it at all.
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:${SIGNED_SERVER_PORT}/.well-known/ucp > /dev/null 2>&1; then
+              echo "Signing server is ready"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Signing server failed to start within 30 seconds"
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: Run conformance tests with signed requests
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        working-directory: conformance
+        run: |
+          uv run ucp-conformance \
+            --server_url=http://localhost:${SIGNED_SERVER_PORT} \
+            --simulation_secret=${SIMULATION_SECRET} \
+            --conformance_input=shopping/fixtures/flower_shop/conformance_input.json \
+            --sign_requests \
             --suite=all \
             -v

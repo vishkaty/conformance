@@ -18,7 +18,7 @@ Holds the per-release Payment Terms URLs and a mock agent profile server that
 declares the extension, so only the suites that opt in negotiate it.
 """
 
-import json
+from typing import Any
 
 from fastapi.responses import JSONResponse
 
@@ -62,41 +62,45 @@ class TermsAgentProfileServer(AgentProfileServer):
 
     @self.app.get(self.TERMS_PROFILE_PATH, response_model=None)
     async def get_terms_profile() -> JSONResponse:
-      """Return an agent profile that negotiates the payment-terms extension.
+      """Return the agent profile that negotiates payment terms."""
+      return JSONResponse(
+        content=self.render_terms_profile(), headers=self.PROFILE_HEADERS
+      )
 
-      A release that does not define Payment Terms gets the plain profile
-      unchanged, so the route never advertises a capability whose spec and
-      schema do not exist at that release.
-      """
-      content = self._profile_template.replace(
-        "{webhook_port}", str(self.webhook_port)
-      ).replace("{ucp_version}", self.ucp_version)
-      content_dict = json.loads(content)
-      terms = terms_release(self.ucp_version)
-      if terms is None:
-        return JSONResponse(content=content_dict)
-      capabilities = content_dict["ucp"].setdefault("capabilities", {})
-      # Terms extends checkout and order (terms.md "Discovery"), and the
-      # intersection algorithm prunes an extension whose parent is absent
-      # (core-concepts.md "Extensions"), so checkout is declared with the path
-      # this release uses.
-      capabilities["dev.ucp.shopping.checkout"] = [
-        {
-          "name": "dev.ucp.shopping.checkout",
-          "version": self.ucp_version,
-          "spec": terms["checkout_spec"],
-          "schema": terms["checkout_schema"],
-        }
-      ]
-      capabilities[PT_CAPABILITY] = [
-        {
-          "version": self.ucp_version,
-          "extends": [
-            "dev.ucp.shopping.checkout",
-            "dev.ucp.shopping.order",
-          ],
-          "spec": terms["spec"],
-          "schema": terms["schema"],
-        }
-      ]
-      return JSONResponse(content=content_dict)
+  def render_terms_profile(self) -> dict[str, Any]:
+    """Return an agent profile that negotiates the payment-terms extension.
+
+    Built on `render_profile`, so it carries the signing key and the webhook
+    address like every other profile. A release that does not define Payment
+    Terms gets the plain profile unchanged, so this never advertises a
+    capability whose spec and schema do not exist at that release.
+    """
+    content_dict = self.render_profile()
+    terms = terms_release(self.ucp_version)
+    if terms is None:
+      return content_dict
+    capabilities = content_dict["ucp"].setdefault("capabilities", {})
+    # Terms extends checkout and order (terms.md "Discovery"), and the
+    # intersection algorithm prunes an extension whose parent is absent
+    # (core-concepts.md "Extensions"), so checkout is declared with the path
+    # this release uses.
+    capabilities["dev.ucp.shopping.checkout"] = [
+      {
+        "name": "dev.ucp.shopping.checkout",
+        "version": self.ucp_version,
+        "spec": terms["checkout_spec"],
+        "schema": terms["checkout_schema"],
+      }
+    ]
+    capabilities[PT_CAPABILITY] = [
+      {
+        "version": self.ucp_version,
+        "extends": [
+          "dev.ucp.shopping.checkout",
+          "dev.ucp.shopping.order",
+        ],
+        "spec": terms["spec"],
+        "schema": terms["schema"],
+      }
+    ]
+    return content_dict

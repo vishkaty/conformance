@@ -175,11 +175,12 @@ _TEST_OPTIONS = (
   "test_data_dir",
   "discovery_url",
   "webhook_base_url",
+  "signing_key",
 )
 
 # Options that name a file, and one that names a folder. The tests use
 # their defaults for a path that does not exist, so the runner checks them.
-_FILE_OPTIONS = ("conformance_input", "fixture_config")
+_FILE_OPTIONS = ("conformance_input", "fixture_config", "signing_key")
 _DIR_OPTIONS = ("test_data_dir",)
 
 
@@ -235,6 +236,8 @@ def _sync_absl_flags(args: argparse.Namespace) -> None:
       flag_args.append(f"--{name}={value}")
   if args.verbose_http:
     flag_args.append("--verbose_http")
+  if args.sign_requests:
+    flag_args.append("--sign_requests")
 
   flags.FLAGS(flag_args, known_only=True)
 
@@ -250,9 +253,18 @@ TARGET_KEYS = (
   "test_data_dir",
   "agent_profile_url",
   "webhook_base_url",
+  "signing_key",
+  "sign_requests",
 )
+# The one option a target may give as a boolean rather than a string.
+_TARGET_BOOL_KEYS = ("sign_requests",)
 # The options that are paths, resolved against the target folder.
-_TARGET_PATH_KEYS = ("conformance_input", "fixture_config", "test_data_dir")
+_TARGET_PATH_KEYS = (
+  "conformance_input",
+  "fixture_config",
+  "test_data_dir",
+  "signing_key",
+)
 DEFAULT_SERVER_URL = "http://localhost:8182"
 
 
@@ -268,7 +280,7 @@ def load_target(target_dir: str) -> dict[str, str]:
 
   Raises:
     TargetError: The file is missing, is not JSON, or is not an object, or
-      a known option is not a string.
+      a known option is not a string, or sign_requests is not a boolean.
 
   """
   path = Path(target_dir) / TARGET_FILE
@@ -285,6 +297,11 @@ def load_target(target_dir: str) -> dict[str, str]:
     value = data.get(key)
     if value in (None, ""):
       continue
+    if key in _TARGET_BOOL_KEYS:
+      if not isinstance(value, bool):
+        raise TargetError(f"{path}: {key} is not true or false")
+      options[key] = value
+      continue
     if not isinstance(value, str):
       raise TargetError(f"{path}: {key} is not a string")
     if key in _TARGET_PATH_KEYS:
@@ -300,6 +317,12 @@ def apply_target(args: argparse.Namespace, target: dict[str, str]) -> None:
   $UCP_SERVER_URL, then DEFAULT_SERVER_URL.
   """
   for key, value in target.items():
+    # sign_requests is a switch, so it is False rather than None when the
+    # command line leaves it out; a target may turn it on but never off.
+    if key in _TARGET_BOOL_KEYS:
+      if value:
+        setattr(args, key, True)
+      continue
     if getattr(args, key) is None:
       setattr(args, key, value)
   if args.server_url is None:
@@ -416,6 +439,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     help="Log every HTTP request and response, with headers and bodies.",
   )
   parser.add_argument(
+    "--sign_requests",
+    action="store_true",
+    help="Sign every request per RFC 9421 and publish the public key on the "
+    "test agent's profile, so a business that requires a credential can "
+    "verify one. Off by default.",
+  )
+  parser.add_argument(
+    "--signing_key",
+    default=None,
+    help="PEM file holding the P-256 private key to sign with. Giving it "
+    "turns on --sign_requests. It is required when --agent_profile_url is "
+    "not on this machine; otherwise the default is a standing key published "
+    "in this repository, whose public half the agent profile serves.",
+  )
+  parser.add_argument(
     "--dry-run",
     action="store_true",
     help="List selected test cases without contacting the server.",
@@ -438,6 +476,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except TargetError as error:
       parser.error(f"--target_dir: {error}")
   apply_target(args, target)
+  # A key is only of use for signing, and a key that was given and then
+  # ignored would send every request unsigned to a business that asked for
+  # one, which is the failure the missing-file check above exists to stop.
+  if args.signing_key:
+    args.sign_requests = True
   return args
 
 

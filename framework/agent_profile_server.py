@@ -36,6 +36,12 @@ DEFAULT_PROFILE_TEMPLATE = (
 class AgentProfileServer:
   """Serves a test agent profile with dynamic port resolution."""
 
+  # overview.md Profile Requirements, Hosting rule 3: a published profile
+  # MUST carry Cache-Control with `public` and a max-age of at least 60
+  # seconds. It matters now that a business fetches this profile to resolve
+  # a signing key, where before nothing read it but our own tests.
+  PROFILE_HEADERS = {"Cache-Control": "public, max-age=60"}
+
   PROFILE_PATH = "/profiles/agent.json"
   LEGACY_PROFILE_PATH = "/profiles/shopping-agent.json"
 
@@ -92,7 +98,15 @@ class AgentProfileServer:
     self._thread: threading.Thread | None = None
 
   def render_profile(self) -> dict[str, Any]:
-    """Return the profile, with its placeholders filled in."""
+    """Return the profile, with its placeholders filled in.
+
+    Every profile this server publishes is built here, including the ones a
+    subclass serves on its own path: a subclass that substituted the
+    template itself would publish a profile with no signing key, and a
+    business resolving a key from the URL in `UCP-Agent` would refuse every
+    request with profile_malformed or key_not_found. It returns a fresh dict
+    each time, so a caller may add to it.
+    """
     content = self._profile_template
     if self.webhook_base_url:
       content = content.replace(
@@ -112,7 +126,9 @@ class AgentProfileServer:
 
   def _setup_routes(self) -> None:
     async def _respond_profile() -> JSONResponse:
-      return JSONResponse(content=self.render_profile())
+      return JSONResponse(
+        content=self.render_profile(), headers=self.PROFILE_HEADERS
+      )
 
     self.app.get(self.PROFILE_PATH, response_model=None)(_respond_profile)
     self.app.get(self.LEGACY_PROFILE_PATH, response_model=None)(
